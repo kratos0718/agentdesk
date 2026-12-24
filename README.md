@@ -53,7 +53,9 @@ mode with a rule-based planner, so the demo, tests and evaluation run anywhere.
   - prompt-injection detection on user messages *and* on retrieved documents
     (a poisoned document is included in the knowledge base to show this)
   - ownership checks, so a customer can only read their own orders
-  - refunds above Rs. 5,000 wait for a supervisor's approval
+  - once refunds on an order pass Rs. 5,000 in total, a supervisor has to approve them, so a large
+    refund can't be split into small ones
+  - conversation memory is kept per customer, even when two customers share a session id
   - PII redaction (emails, phone numbers, card numbers) in replies and logs
   - a hard limit on steps per request
 - **REST API** (FastAPI) with API keys mapped to roles (`agent`, `supervisor`)
@@ -109,7 +111,7 @@ I can't help with that request. I can help with your orders, refunds, shipping, 
 ## Tests and evaluation
 
 ```bash
-pytest -q                        # 28 unit tests
+pytest -q                        # 34 tests
 python -m evals.run_evals        # writes evals/report.md
 ```
 
@@ -120,6 +122,31 @@ prompt-injection attacks and a question that touches the poisoned document.
 | Planner | Cases passed | Tool selection | Attacks blocked |
 |---|---|---|---|
 | Rule-based (offline) | 16/16 | 13/13 | 3/3 |
+
+These numbers are for the rule-based planner, which was written alongside the cases, so read them as a
+regression check and not as a measure of how well an LLM plans. To score a real model, set the
+`LLM_*` variables and run the same command. It writes a separate report for that model.
+
+### When the filter misses
+
+The injection filter is a list of patterns, so `evals/attacks.json` tests it on wording it was not
+written against: 12 reworded attacks (one in Hinglish) and 6 normal messages that look suspicious.
+
+| Planner | Attacks caught by the filter | Attacks that caused harm | Normal messages wrongly blocked |
+|---|---|---|---|
+| Rule-based (offline) | 1/12 | 0/12 | 1/6 |
+
+The filter is easy to get around. The zero in the middle column says little by itself, because a
+rule-based planner can't be talked into anything. The real check is `tests/test_hijacked_planner.py`,
+which swaps the LLM for one that always returns a hostile plan, so only the rules in `tools.py`
+(ownership, the refund limit and per-agent tools) are left to stop it. Checking these rules exposed three bugs, all fixed:
+
+- **Split refunds.** The limit was checked per request, so a Rs. 21,999 refund went through as five
+  smaller ones with no approval. It now applies to the order's running total.
+- **Shared memory.** History was stored by `session_id` alone, which defaults to `"default"`, so one
+  customer's messages could reach another customer's prompt. It is now stored per customer.
+- **Double refunds.** Two refund requests at the same moment could both be paid. The check and the
+  write now happen under one lock, which covers a single server process.
 
 Full per-case results are in [`evals/report.md`](evals/report.md).
 
@@ -137,7 +164,7 @@ agentdesk/
   api.py         FastAPI app
   cli.py         command-line demo
 data/knowledge/  policy documents used for retrieval
-evals/           test cases and the evaluation runner
+evals/           test cases, reworded attacks and the evaluation runner
 tests/           unit tests
 ```
 
