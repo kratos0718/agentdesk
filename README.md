@@ -5,6 +5,9 @@ A multi-agent assistant for customer operations. It takes a support request such
 takes actions through tools, and answers with sources, while keeping risky actions
 behind guardrails and human approval.
 
+**[Try to break it in your browser](https://kratos0718.github.io/agentdesk/)**: you play a hijacked model and try to
+get a refund past the rules. It runs the real tools from this repo, with no live AI model and made-up customers.
+
 ## How it works
 
 ```
