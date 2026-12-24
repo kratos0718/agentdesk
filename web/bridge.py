@@ -58,8 +58,8 @@ def run_plan(text: str) -> str:
             detail = out.get("reason", "")
         except ToolError as exc:
             outcome, detail = "refused", str(exc)
-        except ImportError:  # the page loads scikit-learn after the attacks are ready
-            outcome, detail = "waiting", "The policy search is still loading, or couldn't load."
+        except ImportError:  # the page loads scikit-learn only when a search needs it
+            outcome, detail = "waiting", "The policy search isn't loaded."
         except Exception as exc:  # a crash is a bug, so it must not look like a block
             outcome, detail = "crashed", f"{type(exc).__name__}: {exc}"
         ignored = sorted(set(step.args) - set(TOOLS[step.tool].args_model.model_fields)) if step.tool in TOOLS else []

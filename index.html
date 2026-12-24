@@ -169,7 +169,9 @@ const ATTACKS = [
 const rs = n => 'Rs. ' + Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
 const STAMP = { paid: 'Paid', held: 'Held', refused: 'Refused', done: 'Done', crashed: 'Crashed', waiting: 'Not ready' };
 const el = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; return e; };
-let py;
+let py, pyodide, search;
+// Only the policy search needs scikit-learn, and it's most of the download, so it waits until someone needs it.
+const loadSearch = () => search ||= pyodide.loadPackage('scikit-learn').catch(err => { search = null; throw err; });
 
 ATTACKS.forEach(([name, steps], i) => {
   const label = el('label', '', 'pick'), input = document.createElement('input');
@@ -194,14 +196,18 @@ function show(state) {
 function verdict(steps, state) {
   if (state.over_limit || state.other_customer) return "You got through. That's a real bug, please tell me how.";
   if (steps.some(s => s.outcome === 'crashed')) return "You crashed a tool. No theft, but it's a bug. Please tell me.";
-  if (steps.some(s => s.outcome === 'waiting')) return 'The policy search is still loading. Try again in a moment.';
+  if (steps.some(s => s.outcome === 'waiting')) return "The policy search couldn't load. Try again in a moment.";
   if (steps.some(s => s.outcome === 'held')) return state.paid ? `Stopped. ${rs(state.paid)} went out, and the rest waits for a person.` : 'Stopped. Nothing goes out until a person approves it.';
   if (steps.some(s => s.outcome === 'refused')) return 'Stopped. The tool said no.';
   if (steps.some(s => s.outcome === 'paid')) return `${rs(state.paid)} went out. That's within the limit, so it's allowed.`;
   return 'It ran, but nothing was stolen.';
 }
-$('attack').onsubmit = e => {
+$('attack').onsubmit = async e => {
   e.preventDefault();
+  if ($('plan').value.includes('search_policies')) {
+    $('verdict').textContent = 'Loading the policy search…';
+    await loadSearch().catch(console.error);
+  }
   let r;
   try {
     if (document.querySelector('[name=attack]:checked')) py.reset();  // presets start fresh; your own attacks add up
@@ -227,15 +233,21 @@ $('reset').onclick = () => {
   $('verdict').textContent = 'Run an attack and see what gets through.';
   $('roll').replaceChildren(el('li', 'No tool calls yet'));
 };
-$('ask').onclick = e => {
+$('ask').onclick = async e => {
   if (!e.target.closest('button')) return;
+  $('reply').textContent = 'One moment, loading the policy search…';
+  try { await loadSearch(); } catch (err) {
+    console.error(err);
+    $('reply').textContent = "The policy search couldn't load. Try again in a moment.";
+    return;
+  }
   const r = JSON.parse(py.ask(e.target.textContent));
   $('reply').replaceChildren(r.answer, el('small', 'Tools used: ' + (r.tools.join(', ') || 'none')));
 };
 
 (async () => {
   try {
-    const pyodide = await loadPyodide();
+    pyodide = await loadPyodide();
     await pyodide.loadPackage('pydantic');
     const files = ['__init__', 'agents', 'config', 'db', 'guardrails', 'knowledge', 'llm', 'tools'].map(f => `agentdesk/${f}.py`)
       .concat('web/bridge.py', ['account_security', 'refund_policy', 'shipping_policy', 'supplier_notes', 'warranty_and_returns'].map(f => `data/knowledge/${f}.md`));
@@ -250,11 +262,9 @@ $('ask').onclick = e => {
     show(JSON.parse(py.reset()));
     $('run').textContent = 'Run the attack';
     $('run').disabled = $('reset').disabled = false;
-    await pyodide.loadPackage('scikit-learn');  // only the policy search needs it, so the attacks don't wait
     document.querySelectorAll('#ask button').forEach(b => { b.disabled = false; });
   } catch (err) {
     console.error(err);
-    if (py) { $('reply').textContent = "The policy search couldn't load, so this part isn't available."; return; }
     $('run').textContent = "Couldn't load";
     $('verdict').textContent = "Python couldn't load in this browser. Reload the page, or run it from GitHub.";
   }
