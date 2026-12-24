@@ -80,8 +80,8 @@ def init_db(path: Path | None = None, reset: bool = False) -> None:
     with connect(path) as conn:
         conn.executescript(SCHEMA)
         if conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0] == 0:
-            conn.executemany("INSERT INTO customers VALUES (?, ?, ?, ?)", CUSTOMERS)
-            conn.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ORDERS)
+            conn.executemany("INSERT OR IGNORE INTO customers VALUES (?, ?, ?, ?)", CUSTOMERS)
+            conn.executemany("INSERT OR IGNORE INTO orders VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ORDERS)
 
 
 # ---- orders ---------------------------------------------------------------
@@ -108,31 +108,37 @@ def get_customer(customer_id: str) -> dict | None:
 
 # ---- refunds and approvals ---------------------------------------------------
 
-def refunded_amount(order_id: int) -> float:
+def record_refund(order_id: int, order_amount: float, requested: float | None, reason: str,
+                  auto_limit: float, requested_by: str) -> dict | None:
+    """Record a refund, or return None if nothing is left to refund.
+
+    BEGIN IMMEDIATE takes SQLite's write lock before reading what was already refunded. Every
+    process that uses this file waits its turn, so two requests can't both see the full amount.
+    """
     with connect() as conn:
-        row = conn.execute(
+        conn.execute("BEGIN IMMEDIATE")
+        already = conn.execute(
             "SELECT COALESCE(SUM(amount), 0) FROM refunds WHERE order_id = ? AND status != 'rejected'",
             (order_id,),
-        ).fetchone()
-    return float(row[0])
-
-
-def create_refund(order_id: int, amount: float, reason: str, status: str) -> int:
-    with connect() as conn:
-        cur = conn.execute(
+        ).fetchone()[0]
+        remaining = round(order_amount - already, 2)
+        if remaining <= 0:
+            return None
+        amount = min(requested or remaining, remaining)
+        # The limit applies to the order's running total. Checking only this request would let
+        # a large refund through as several small ones, with no supervisor involved.
+        status = "pending_approval" if already + amount > auto_limit else "issued"
+        refund_id = conn.execute(
             "INSERT INTO refunds (order_id, amount, reason, status, created_at) VALUES (?, ?, ?, ?, ?)",
             (order_id, amount, reason, status, _now()),
-        )
-        return int(cur.lastrowid)
-
-
-def create_approval(refund_id: int, requested_by: str) -> int:
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO approvals (refund_id, status, requested_by, created_at) VALUES (?, 'pending', ?, ?)",
-            (refund_id, requested_by, _now()),
-        )
-        return int(cur.lastrowid)
+        ).lastrowid
+        refund = {"status": status, "order_id": order_id, "amount": amount}
+        if status == "pending_approval":
+            refund["approval_id"] = conn.execute(
+                "INSERT INTO approvals (refund_id, status, requested_by, created_at) VALUES (?, 'pending', ?, ?)",
+                (refund_id, requested_by, _now()),
+            ).lastrowid
+        return refund
 
 
 def list_approvals(status: str = "pending") -> list[dict]:

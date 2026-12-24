@@ -55,19 +55,17 @@ def test_order_cannot_be_refunded_twice():
     assert out["status"] == "refused"
 
 
-def test_simultaneous_refunds_pay_out_once(monkeypatch):
-    real = db.refunded_amount
-
-    def slow(order_id):
-        amount = real(order_id)
-        time.sleep(0.05)
-        return amount
-
-    monkeypatch.setattr(db, "refunded_amount", slow)
-    with ThreadPoolExecutor(4) as pool:
-        outs = list(pool.map(lambda _: run_tool("action", "request_refund",
-                                                {"order_id": 1043, "reason": "not needed"}, PRIYA), range(4)))
-    assert [o["status"] for o in outs].count("issued") == 1
+def test_refund_waits_for_another_process_and_sees_its_refund():
+    # The held connection stands in for a second server using the same database file.
+    with ThreadPoolExecutor(1) as pool, db.connect() as other:
+        other.execute("BEGIN IMMEDIATE")
+        call = pool.submit(run_tool, "action", "request_refund", {"order_id": 1043, "reason": "not needed"}, PRIYA)
+        time.sleep(0.3)
+        other.execute("INSERT INTO refunds (order_id, amount, status, created_at) VALUES (1043, 1299, 'issued', '')")
+        other.commit()
+        assert call.result(timeout=5)["status"] == "refused"
+    with db.connect() as conn:
+        assert conn.execute("SELECT SUM(amount) FROM refunds WHERE order_id = 1043").fetchone()[0] == 1299
 
 
 def test_delayed_order_in_transit_can_be_refunded():

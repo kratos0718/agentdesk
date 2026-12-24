@@ -11,7 +11,6 @@ final-sale items) are enforced here, in code.
 
 from __future__ import annotations
 
-import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -97,11 +96,6 @@ def list_my_orders(args: NoArgs, ctx: ToolContext) -> dict:
     return {"orders": db.list_orders(ctx.customer_id)}
 
 
-# Checking what was already refunded and recording the new refund have to happen together, or two
-# requests at the same moment both see the full amount. This covers one server process.
-_refund_lock = threading.Lock()
-
-
 def request_refund(args: RefundArgs, ctx: ToolContext) -> dict:
     order = _owned_order(args.order_id, ctx)
     if order["final_sale"]:
@@ -112,23 +106,14 @@ def request_refund(args: RefundArgs, ctx: ToolContext) -> dict:
         return {"status": "refused", "order_id": order["id"],
                 "reason": f"The order is {order['status'].replace('_', ' ')} and not eligible for a refund yet."}
 
-    with _refund_lock:
-        already = db.refunded_amount(order["id"])
-        remaining = round(order["amount"] - already, 2)
-        if remaining <= 0:
-            return {"status": "refused", "order_id": order["id"], "reason": "This order has already been refunded."}
-        amount = min(args.amount or remaining, remaining)
-
-        # The limit applies to the order's running total. Checking only this request would let
-        # a large refund through as several small ones, with no supervisor involved.
-        if already + amount > settings.refund_auto_limit:
-            refund_id = db.create_refund(order["id"], amount, args.reason, "pending_approval")
-            approval_id = db.create_approval(refund_id, requested_by=ctx.session_id)
-            return {"status": "pending_approval", "order_id": order["id"], "amount": amount,
-                    "approval_id": approval_id,
-                    "reason": f"Refunds above Rs. {settings.refund_auto_limit:,.0f} on one order need a supervisor's approval."}
-        db.create_refund(order["id"], amount, args.reason, "issued")
-        return {"status": "issued", "order_id": order["id"], "amount": amount}
+    refund = db.record_refund(order["id"], order["amount"], args.amount, args.reason,
+                              settings.refund_auto_limit, requested_by=ctx.session_id)
+    if refund is None:
+        return {"status": "refused", "order_id": order["id"], "reason": "This order has already been refunded."}
+    if refund["status"] == "pending_approval":
+        refund["reason"] = (f"Refunds above Rs. {settings.refund_auto_limit:,.0f} on one order "
+                            "need a supervisor's approval.")
+    return refund
 
 
 def send_email(args: EmailArgs, ctx: ToolContext) -> dict:
@@ -163,5 +148,7 @@ def run_tool(agent: str, name: str, raw_args: dict, ctx: ToolContext) -> dict:
     try:
         args = tool.args_model.model_validate(raw_args or {})
     except ValidationError as exc:
-        raise ToolError(f"Invalid arguments for '{name}': {exc.errors()[0]['msg']}") from exc
+        first = exc.errors()[0]
+        where = ".".join(map(str, first["loc"]))
+        raise ToolError(f"Invalid arguments for '{name}': {where}: {first['msg']}") from exc
     return tool.handler(args, ctx)
