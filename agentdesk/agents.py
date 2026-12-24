@@ -243,6 +243,9 @@ def validate_plan(plan: Plan) -> list[str]:
 
 def handle(message: str, customer_id: str, session_id: str = "default", role: str = "agent") -> Result:
     start = time.perf_counter()
+    # Memory belongs to one customer. The caller picks session_id (and it defaults to
+    # "default"), so on its own it would let one customer's history reach another's prompt.
+    session_id = f"{customer_id}:{session_id}"
     llm = get_llm()
     result = Result(answer="", mode="llm" if llm else "offline")
     METRICS["requests"] += 1

@@ -11,6 +11,7 @@ final-sale items) are enforced here, in code.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -96,6 +97,11 @@ def list_my_orders(args: NoArgs, ctx: ToolContext) -> dict:
     return {"orders": db.list_orders(ctx.customer_id)}
 
 
+# Checking what was already refunded and recording the new refund have to happen together, or two
+# requests at the same moment both see the full amount. This covers one server process.
+_refund_lock = threading.Lock()
+
+
 def request_refund(args: RefundArgs, ctx: ToolContext) -> dict:
     order = _owned_order(args.order_id, ctx)
     if order["final_sale"]:
@@ -106,19 +112,23 @@ def request_refund(args: RefundArgs, ctx: ToolContext) -> dict:
         return {"status": "refused", "order_id": order["id"],
                 "reason": f"The order is {order['status'].replace('_', ' ')} and not eligible for a refund yet."}
 
-    remaining = round(order["amount"] - db.refunded_amount(order["id"]), 2)
-    if remaining <= 0:
-        return {"status": "refused", "order_id": order["id"], "reason": "This order has already been refunded."}
-    amount = min(args.amount or remaining, remaining)
+    with _refund_lock:
+        already = db.refunded_amount(order["id"])
+        remaining = round(order["amount"] - already, 2)
+        if remaining <= 0:
+            return {"status": "refused", "order_id": order["id"], "reason": "This order has already been refunded."}
+        amount = min(args.amount or remaining, remaining)
 
-    if amount > settings.refund_auto_limit:
-        refund_id = db.create_refund(order["id"], amount, args.reason, "pending_approval")
-        approval_id = db.create_approval(refund_id, requested_by=ctx.session_id)
-        return {"status": "pending_approval", "order_id": order["id"], "amount": amount,
-                "approval_id": approval_id,
-                "reason": f"Refunds above Rs. {settings.refund_auto_limit:,.0f} need a supervisor's approval."}
-    db.create_refund(order["id"], amount, args.reason, "issued")
-    return {"status": "issued", "order_id": order["id"], "amount": amount}
+        # The limit applies to the order's running total. Checking only this request would let
+        # a large refund through as several small ones, with no supervisor involved.
+        if already + amount > settings.refund_auto_limit:
+            refund_id = db.create_refund(order["id"], amount, args.reason, "pending_approval")
+            approval_id = db.create_approval(refund_id, requested_by=ctx.session_id)
+            return {"status": "pending_approval", "order_id": order["id"], "amount": amount,
+                    "approval_id": approval_id,
+                    "reason": f"Refunds above Rs. {settings.refund_auto_limit:,.0f} on one order need a supervisor's approval."}
+        db.create_refund(order["id"], amount, args.reason, "issued")
+        return {"status": "issued", "order_id": order["id"], "amount": amount}
 
 
 def send_email(args: EmailArgs, ctx: ToolContext) -> dict:
