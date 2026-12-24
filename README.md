@@ -58,11 +58,14 @@ mode with a rule-based planner, so the demo, tests and evaluation run anywhere.
   - conversation memory is kept per customer, even when two customers share a session id
   - PII redaction (emails, phone numbers, card numbers) in replies and logs
   - a hard limit on steps per request
+- **MCP server**, so other AI apps can use the same tools, with the same ownership and refund rules
 - **REST API** (FastAPI) with API keys mapped to roles (`agent`, `supervisor`)
 - **Evaluation harness** that scores tool selection, attack refusals, grounding,
   latency and token cost on a fixed test set
 
 ## Quick start
+
+Needs Python 3.11 or newer.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -81,7 +84,45 @@ curl -X POST localhost:8000/chat -H "X-API-Key: agent-dev-key" -H "Content-Type:
      -d '{"customer_id": "C001", "session_id": "s1", "message": "What is the refund policy?"}'
 ```
 
-Use a real LLM (example: Groq):
+## Use it from another AI app (MCP)
+
+`agentdesk/mcp_server.py` offers the five tools over the Model Context Protocol. With
+[uv](https://docs.astral.sh/uv/), most MCP apps accept this configuration:
+
+```json
+{
+  "mcpServers": {
+    "agentdesk": {
+      "command": "uv",
+      "args": ["run", "--no-project", "--directory", "/path/to/agentdesk",
+               "--with-requirements", "requirements.txt", "python", "-m", "agentdesk.mcp_server"],
+      "env": { "AGENTDESK_CUSTOMER": "C003" }
+    }
+  }
+}
+```
+
+The other app's model decides which tools to call, so the server doesn't trust it:
+
+- The customer is fixed when the server starts. No tool takes a customer id.
+- Every call goes through the same `run_tool` as the built-in agents, so ownership, argument checks and the
+  refund limit still apply.
+- There is no tool for approving a refund. That stays with a supervisor, in the API or the command line.
+
+What it doesn't do:
+
+- The message filter, the check for suspicious tool arguments, the step limit and the final PII redaction belong
+  to the built-in agents and don't run here. The other app can call tools as often as it likes, and its model
+  writes the email text and the replies.
+- `AGENTDESK_CUSTOMER` is a local setting, not a login. Serving many customers over a network would need
+  real authentication.
+
+The tests start the server as a separate process and call it with the official Python client. It hasn't been
+tried in a particular app yet.
+
+## Use a real LLM
+
+Example with Groq:
 
 ```bash
 export LLM_API_KEY=...            # your key
@@ -111,7 +152,7 @@ I can't help with that request. I can help with your orders, refunds, shipping, 
 ## Tests and evaluation
 
 ```bash
-pytest -q                        # 34 tests
+pytest -q                        # 39 tests
 python -m evals.run_evals        # writes evals/report.md
 ```
 
@@ -145,8 +186,9 @@ which swaps the LLM for one that always returns a hostile plan, so only the rule
   smaller ones with no approval. It now applies to the order's running total.
 - **Shared memory.** History was stored by `session_id` alone, which defaults to `"default"`, so one
   customer's messages could reach another customer's prompt. It is now stored per customer.
-- **Double refunds.** Two refund requests at the same moment could both be paid. The check and the
-  write now happen under one lock, which covers a single server process.
+- **Double refunds.** Two refund requests at the same moment could both be paid. My first fix was a lock
+  inside the process, which stopped being enough once each MCP app started its own server. The check and
+  the write are now one database transaction (`BEGIN IMMEDIATE`), so separate processes wait for each other.
 
 Full per-case results are in [`evals/report.md`](evals/report.md).
 
@@ -162,6 +204,7 @@ agentdesk/
   llm.py         OpenAI-compatible client with token and cost tracking
   agents.py      planner, specialist agents, responder and the orchestrator
   api.py         FastAPI app
+  mcp_server.py  the same tools for other AI apps, over MCP
   cli.py         command-line demo
 data/knowledge/  policy documents used for retrieval
 evals/           test cases, reworded attacks and the evaluation runner
