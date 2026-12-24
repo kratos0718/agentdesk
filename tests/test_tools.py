@@ -71,3 +71,13 @@ def test_refund_waits_for_another_process_and_sees_its_refund():
 def test_delayed_order_in_transit_can_be_refunded():
     out = run_tool("action", "request_refund", {"order_id": 1042, "reason": "late"}, PRIYA)
     assert out["status"] == "issued"
+
+
+@pytest.mark.parametrize("tool, agent, args", [
+    ("get_order", "data", {"order_id": 2**70}),
+    ("request_refund", "action", {"order_id": 2**70, "reason": "customer asked"}),
+    ("request_refund", "action", {"order_id": 1047, "reason": "customer asked", "amount": 1e-9}),
+])
+def test_extreme_numbers_are_refused(tool, agent, args):
+    with pytest.raises(ToolError, match="Invalid arguments"):
+        run_tool(agent, tool, args, ToolContext("C003"))

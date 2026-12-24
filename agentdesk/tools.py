@@ -18,7 +18,6 @@ from pydantic import BaseModel, Field, ValidationError
 
 from . import db
 from .config import settings
-from .knowledge import get_index
 
 
 class ToolError(Exception):
@@ -48,12 +47,14 @@ class Tool:
 
 # ---- argument models ---------------------------------------------------------
 
+MAX_ID = 2**63 - 1  # the largest integer SQLite can store
+
 class SearchArgs(BaseModel):
     query: str = Field(min_length=2, max_length=300, description="What to look up in the policy documents")
 
 
 class OrderArgs(BaseModel):
-    order_id: int = Field(gt=0, description="Order number, for example 1042")
+    order_id: int = Field(gt=0, le=MAX_ID, description="Order number, for example 1042")
 
 
 class NoArgs(BaseModel):
@@ -61,9 +62,9 @@ class NoArgs(BaseModel):
 
 
 class RefundArgs(BaseModel):
-    order_id: int = Field(gt=0)
+    order_id: int = Field(gt=0, le=MAX_ID)
     reason: str = Field(min_length=3, max_length=300)
-    amount: Optional[float] = Field(default=None, gt=0, description="Leave empty to refund the remaining order value")
+    amount: Optional[float] = Field(default=None, ge=0.01, description="Leave empty to refund the remaining order value")
 
 
 class EmailArgs(BaseModel):
@@ -83,6 +84,8 @@ def _owned_order(order_id: int, ctx: ToolContext) -> dict:
 
 
 def search_policies(args: SearchArgs, ctx: ToolContext) -> dict:
+    from .knowledge import get_index  # imported here so the other tools don't need scikit-learn
+
     hits = get_index().search(args.query, k=3)
     return {"results": [{"source": h.source, "text": h.text, "score": h.score} for h in hits]}
 
